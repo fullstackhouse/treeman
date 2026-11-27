@@ -11,10 +11,12 @@ Our diff against upstream is **new files**, plus the smallest possible edits to 
 We do **not** delete the parts we don't use (the MCP server, the TUI, the MySQL/Mongo drivers,
 `treeman git`). Dead code costs disk; a 20k-line deletion costs us every future merge.
 
-A new engine family is the one shape that cannot honour "new files only" — the engine registry,
-the config schema, prepare, resolve and the generated docs all have to learn it. The patch index
-below names each such patch and `.github/workflows/fsh-vet.yml` carries the matching allowlist, so
-the blast radius is written down in both places rather than discovered during a merge.
+A new engine family cannot honour "new files only" — the engine registry, the config schema,
+prepare, resolve and the generated docs all have to learn it — and neither can a change to how
+prepare orders and keys its entries (P5), which keeps its logic in new files and hooks prepare's
+run loop, cache key and ES path with a few lines each. The patch index below names each such patch
+and `.github/workflows/fsh-vet.yml` carries the matching allowlist, so the blast radius is written
+down in both places rather than discovered during a merge.
 
 - `master` — untouched mirror of upstream. Never commit here; it only fast-forwards.
 - `fsh` — our branch, and the one we release from. Upstream arrives by **pull request**
@@ -31,10 +33,12 @@ the blast radius is written down in both places rather than discovered during a 
 2. **We need drivers upstream does not have** — Meilisearch, which 7 of our 8 local stacks
    require, and SQL Server, which one client's whole ERP is.
 3. **Two safety fixes we would rather not wait for** (see the patch index).
+4. **One prepare feature upstream does not have** — derived entries (P5), for a search index
+   whose seed reads the app's database.
 
 Everything in (1) is fixable upstream with ~5 lines (`actions/attest-build-provenance`, pinning
 `xilo@v1`, a `dist/` gitignore entry). We intend to offer those. **If upstream takes them, this
-fork's reason to exist shrinks to the drivers, and we should say so here and shrink it.** A fork
+fork's reason to exist shrinks to the drivers and P5, and we should say so here and shrink it.** A fork
 that outlives its justification is just technical debt with a remote.
 
 ## What we actually run
@@ -51,6 +55,7 @@ Every patch is one commit, and one row here. A row without a **Drop when** condi
 | # | Patch | Why | Upstream | Drop when |
 |---|---|---|---|---|
 | P4 | SQL Server (`mssql`) engine family | Groomershop's ERP is Subiekt GT on SQL Server. Its test tier runs against one shared container with hardcoded ids, so two worktrees — or two jest workers — cannot run it at once; Postgres gets per-worktree databases and per-worker clones from treeman, SQL Server got nothing. Upstream supports Postgres/MySQL/Mongo/Redis/ES-OpenSearch/S3 and has a clean driver interface to extend | offer once it has run a few weeks for us | upstream merges it |
+| P5 | Derived entries: `databases[].derived_from` | A per-worktree OpenSearch index that a seed builds from the worktree's own Postgres database. Upstream prepares every entry in parallel and keys each template on its own inputs only, so that seed races the database it reads (drop, migrate, `pg_terminate_backend`), and an index-only re-prepare — template evicted, cluster upgraded — snapshots one worktree's rows into the shared template or restores an empty one over another worktree's data. P5 prepares a derived entry after its source, folds the source's fingerprint into its key, and rebuilds it in place, without a snapshot, when the source was left as it was. Also: recovery never drops by an empty prefix — upstream recovers an index entry by its `name_template`, which is empty and matches every index on the cluster, and P5 by its `key_prefix`, as teardown does. Config loading ignores unknown keys, so an older binary drops `derived_from` silently: probe for it with `treeman schema dump`, which lists `derived_from` under `DatabaseConfig` | to be filed as an issue | upstream merges an equivalent |
 
 Planned, not yet written:
 
@@ -76,6 +81,9 @@ Planned, not yet written:
 | `internal/db/mssql/` | the SQL Server driver (P4) |
 | `internal/db/ident/mssql.go` | bracket-quoting for SQL Server identifiers (P4) |
 | `e2e/mssql/` | its docker-tier suite: the prepare cycle, plus the driver's clone path, spare claim and rename race (P4) |
+| `internal/config/derived_from.go`, `derived_from_test.go` | `derived_from` validation and its source lookup (P5) |
+| `internal/prepare/derived.go`, `derived_test.go` | a derived entry's wait for its source, and its leave / rebuild-in-place decision; the tests drive it through a fake OpenSearch (P5) |
+| `e2e/derived/` | its docker-tier suite, an OpenSearch 2.19.1 index seeded from Postgres: the seed waits for Postgres, a second worktree restores both templates, a Postgres left as it was leaves the index, a missing prefix is rebuilt in place, and a Postgres input change moves the index to a new template (P5). It is in no `just test-e2e` batch; run it with `go test -tags e2e ./e2e/derived/` |
 
 ## Vetting
 

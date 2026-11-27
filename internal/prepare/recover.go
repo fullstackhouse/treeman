@@ -2,6 +2,7 @@ package prepare
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -132,9 +133,20 @@ func recoverTestClone(
 		return "", nil
 	}
 	defer func() { _ = conn.Close() }()
-	name, err := template.Render(d.NameTemplate, tplCtx)
+	// An index family is named by its key_prefix, as in prepare and
+	// teardown; its name_template is empty. Whatever the engine, an empty
+	// name is refused, not dropped by: DropMatching("") matches every
+	// namespace on the server (FSH P5).
+	tmpl := d.NameTemplate
+	if fam == engine.FamilyES {
+		tmpl = d.KeyPrefix
+	}
+	name, err := template.Render(tmpl, tplCtx)
 	if err != nil {
 		return "", err
+	}
+	if name == "" {
+		return "", errors.New("refusing to drop by an empty prefix")
 	}
 	dropped, err := conn.DropMatching(ctx, name)
 	if err != nil {

@@ -54,6 +54,7 @@ func (c *Config) Validate() error {
 	for i := range c.Databases {
 		errs = appendIfErr(errs, c.validateConnectionSelector(fmt.Sprintf("databases[%d]", i), &c.Databases[i]))
 	}
+	errs = append(errs, c.validateDerivedFrom()...)
 
 	if n := len(c.MainWorktree.Databases); n > len(c.Databases) {
 		errs = appendIfErr(errs, fmt.Errorf(

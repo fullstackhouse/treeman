@@ -1,0 +1,44 @@
+# Derived-entry (FSH P5) e2e fixture: the Postgres an app's database lives
+# in, and the OpenSearch an index built from that database lives in. The
+# container names and ports (15572, 19292) belong to this suite alone, so
+# it runs beside the other suites and a developer's stack. The compose
+# project is the directory's name, as for every suite, which is the name
+# `just test-e2e` looks for when it clears a leftover stack.
+#
+# OpenSearch matches the version FSH runs. A single node leaves an index
+# with a replica yellow, which is the state treeman's snapshot `_clone`
+# meets on a developer's cluster. The disk threshold is off so a nearly
+# full host disk cannot leave the shards unassigned.
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: treeman-e2e-derived-postgres
+    environment:
+      POSTGRES_PASSWORD: pgpw
+    ports:
+      - "15572:5432"
+    healthcheck:
+      # -h 127.0.0.1: the server the entrypoint runs for initdb listens on
+      # the socket only, so a TCP probe passes once the real one is up.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+  opensearch:
+    image: opensearchproject/opensearch:2.19.1
+    container_name: treeman-e2e-derived-opensearch
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"
+      cluster.routing.allocation.disk.threshold_enabled: "false"
+    ports:
+      - "19292:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health | grep -q '\"status\":\"\\(green\\|yellow\\)\"'"]
+      interval: 3s
+      timeout: 5s
+      retries: 60
+      start_period: 20s

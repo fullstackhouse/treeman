@@ -250,7 +250,8 @@ type Outcome struct {
 	// (logged via `prepare:skip`) instead of a worktree:create:error error.
 	// Lets repos like treeman's own checkout declare a sample
 	// `.treeman.yaml` for schema-validation purposes without spawning
-	// stale errors on every finalize.
+	// stale errors on every finalize. An entry with `derived_from` (FSH
+	// P5) is skipped too when its source failed or was skipped.
 	Skipped    bool
 	SkipReason string
 	// IncrementalBase is the fingerprint of the ancestor template this
@@ -259,6 +260,13 @@ type Outcome struct {
 	// build from an incremental build that ran migrate-only on top of
 	// a cached ancestor.
 	IncrementalBase string
+	// Reused is true when the namespace was left exactly as it was:
+	// it was already built at this fingerprint and still exists, so
+	// nothing ran (the built-at gate, templateBuiltTargets). False on
+	// a success means this run restored or built it; on the template
+	// path that is template state at Fingerprint. An entry derived from
+	// this one (derived_from, FSH P5) decides on it.
+	Reused bool
 }
 
 // emitPrepareSkipped writes the `prepare:skip` info event used by
@@ -588,7 +596,8 @@ func cacheHitRestoreAndFanout(
 // driver pool (mysql, postgres, mongo, redis, ES) so they don't
 // contend for the same connections. The slowest engine sets the
 // wall-clock; previously a slow mysql cold-build serialized in
-// front of a 200ms redis flush.
+// front of a 200ms redis flush. The exception is an entry with
+// `derived_from` (FSH P5), which starts once its source has finished.
 func Run(
 	ctx context.Context,
 	cfg *config.Config,
@@ -606,7 +615,8 @@ func Run(
 type RunOptions struct {
 	// OnlyDBIndex restricts the run to a single database when >= 0.
 	// Used by the watcher path so an edit under `databases[i].watch`
-	// only re-prepares that one database. Default 0 means "no
+	// only re-prepares that one database — plus the entries derived
+	// from it (`derived_from`, FSH P5). Default 0 means "no
 	// filter" — callers must set OnlyDBIndex = -1 to *explicitly*
 	// skip filtering, OR leave it at the zero value via Run().
 	OnlyDBIndex int
@@ -641,6 +651,10 @@ func RunFiltered(
 	results := make([]Outcome, len(cfg.Databases))
 	hasResult := make([]bool, len(cfg.Databases))
 	errs := make([]*DBError, len(cfg.Databases))
+	// An entry with derived_from (FSH P5) starts once the entry it
+	// derives from has finished, and is skipped if that one failed or
+	// was skipped.
+	run := newDerivedRun(cfg, opts, tplCtx, worktreePath, st, repoID, worktreeID)
 	// A plain Group, not errgroup.WithContext: databases are independent,
 	// so one failing must not cancel its siblings mid-step (#119 — a dev
 	// DB's failed migrate killed the testing DB's rollback halfway and
@@ -648,11 +662,13 @@ func RunFiltered(
 	// failures are collected into one RunError.
 	var g errgroup.Group
 	for i, d := range cfg.Databases {
-		if opts.FilterDBs && opts.OnlyDBIndex != i {
+		if !run.selected(i) {
 			continue
 		}
 		g.Go(func() error {
-			o, err := prepareOneEngine(ctx, cfg, d, i, tplCtx, worktreePath, st, repoID, worktreeID, inheritedEnv)
+			o, err := run.prepare(ctx, i, func(ctx context.Context) (Outcome, error) {
+				return prepareOneEngine(ctx, cfg, d, i, tplCtx, worktreePath, st, repoID, worktreeID, inheritedEnv)
+			})
 			if err == nil {
 				// A successful template-path run leaves the worktree's
 				// namespaces populated at this fingerprint — record it so the
@@ -1160,6 +1176,7 @@ func cacheHitGeneric(
 			Fingerprint:  key.Fingerprint(),
 			CacheHit:     true,
 			Clones:       clones,
+			Reused:       true,
 		}, true, buildFlight{}, nil
 	}
 	// Cache-hit skips the cold-build path that populates the source DB
@@ -1676,6 +1693,11 @@ func tryIncrementalBuild(
 	started time.Time,
 	ops incrementalOps,
 ) (Outcome, bool, error) {
+	// A derived entry (FSH P5) must run its seed against its source on
+	// every build; this path restores an ancestor and skips the seed.
+	if d.DerivedFrom != "" {
+		return Outcome{}, false, nil
+	}
 	commandsHash := key.LockfileHashes[store.CommandsHashKey]
 	anc, _ := st.FindAncestorSnapshot(ctx, repoID, d.Engine, version, key.DumpHashHex, commandsHash, inputs)
 	if anc == nil {
@@ -3273,6 +3295,18 @@ func prepareES(
 		matched, e := drv.ListMatching(ctx, prefix)
 		return len(matched) > 0, e
 	}
+	// A derived entry (FSH P5) whose source was left as it was is left
+	// as it is, or rebuilt in place from it; otherwise it continues
+	// down the template path below.
+	if d.DerivedFrom != "" {
+		rebuildInPlace := func(ctx context.Context) error {
+			return esColdBuildSteps(ctx, drv, esConnCfg, d, tplCtx, worktreePath, st, repoID, worktreeID, sourcePrefix, inheritedEnv)
+		}
+		if dout, ddone, derr := settleDerived(ctx, st, d, repoID, worktreeID, sourcePrefix, key,
+			esTemplateExists, rebuildInPlace, started); ddone || derr != nil {
+			return dout, derr
+		}
+	}
 	out, done, flight, err := cacheHitGeneric(
 		ctx,
 		esTemplateExists,
@@ -3883,6 +3917,11 @@ func keyFromWalks(
 	if cmdHash != "" {
 		inputHashes["__commands__"] = cmdHash
 	}
+	// 4. A derived entry (FSH P5) holds what its seed read from its
+	// source's database, so the source's fingerprint is an input too.
+	if src, ok := derivedSource(ctx); ok && d.DerivedFrom != "" {
+		inputHashes[derivedFromHashKey] = src.Fingerprint
+	}
 	return snapshot.New(d.Engine, engineVersion, d.Connection, "", "", dumpHash, inputHashes)
 }
 
@@ -3901,6 +3940,11 @@ type FingerprintReport struct {
 	CommandsHash      string                `json:"commands_hash,omitempty"`
 	CachedSnapshot    *store.SnapshotRecord `json:"cached_snapshot,omitempty"`
 	CacheHitAvailable bool                  `json:"cache_hit_available"`
+	// DerivedFrom is set on an entry with `derived_from` (FSH P5) when
+	// ctx carries no outcome of its source: prepare folds the source's
+	// fingerprint into the key, so Fingerprint leaves it out and matches
+	// no cached snapshot, and CacheHitAvailable is not looked up.
+	DerivedFrom string `json:"derived_from,omitempty" jsonschema:"set when this entry derives from another (derived_from): prepare folds that entry's fingerprint into the key and this fingerprint leaves it out, so it is not cache-comparable"`
 }
 
 // InspectFingerprint computes the snapshot fingerprint for one
@@ -3937,6 +3981,10 @@ func InspectFingerprint(
 			continue
 		}
 		rep.InputHashes[k] = v
+	}
+	if _, ok := derivedSource(ctx); d.DerivedFrom != "" && !ok {
+		rep.DerivedFrom = d.DerivedFrom
+		return rep
 	}
 	if st != nil {
 		if rec, err := st.LookupSnapshot(ctx, key.Fingerprint()); err == nil && rec != nil {
