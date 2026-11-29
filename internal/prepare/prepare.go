@@ -3302,8 +3302,23 @@ func prepareES(
 		rebuildInPlace := func(ctx context.Context) error {
 			return esColdBuildSteps(ctx, drv, esConnCfg, d, tplCtx, worktreePath, st, repoID, worktreeID, sourcePrefix, inheritedEnv)
 		}
+		// Present means an index this worktree owns: under the main
+		// worktree's bare prefix, a sibling's indices match too.
+		derivedPresent := func(ctx context.Context, prefix string) (bool, error) {
+			matched, e := drv.ListMatching(ctx, prefix)
+			if e != nil {
+				return false, e
+			}
+			keep := siblingKeep(siblingSlugs(ctx, st, repoID, worktreeID))
+			for _, n := range matched {
+				if keep == nil || keep(n) {
+					return true, nil
+				}
+			}
+			return false, nil
+		}
 		if dout, ddone, derr := settleDerived(ctx, st, d, repoID, worktreeID, sourcePrefix, key,
-			esTemplateExists, rebuildInPlace, started); ddone || derr != nil {
+			derivedPresent, rebuildInPlace, started); ddone || derr != nil {
 			return dout, derr
 		}
 	}

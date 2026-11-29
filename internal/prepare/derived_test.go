@@ -868,6 +868,42 @@ func TestDerivedEntryFollowsItsSource(t *testing.T) {
 	}
 }
 
+// TestDerivedPresenceIgnoresSiblings: under the main worktree's bare
+// prefix a sibling worktree's indices match too, so they must not count as
+// this worktree's index being present — a lost index is rebuilt in place,
+// and the sibling's is left alone.
+func TestDerivedPresenceIgnoresSiblings(t *testing.T) {
+	f := newDerivedFixture(t, `printf template > "$TREEMAN_TARGET_DB"`)
+	f.cfg.Databases[1].KeyPrefix = "idx_"
+	if _, err := f.st.EnsureWorktree(f.ctx, f.repoID, filepath.Join(f.wt, "feat"), "feat", "feat"); err != nil {
+		t.Fatal(err)
+	}
+	f.mustRun("built")
+	if got := f.index("idx_docs"); got != "template" {
+		t.Fatalf("built: index holds %q, want the template state", got)
+	}
+	sibling := filepath.Join(f.esDir, "idx_feat_docs")
+	if err := os.WriteFile(sibling, []byte("sibling"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(f.esDir, "idx_docs")); err != nil {
+		t.Fatal(err)
+	}
+	o := f.mustRun("own index lost, a sibling's present")
+	if o.Reused || o.CacheHit {
+		t.Fatalf("want the lost index rebuilt in place, got %+v", o)
+	}
+	if f.seeds() != 2 {
+		t.Fatalf("seeds=%d, want 2: the sibling's index was taken for this worktree's", f.seeds())
+	}
+	if got := f.index("idx_docs"); got != "template" {
+		t.Fatalf("rebuilt: index holds %q, want the database's state", got)
+	}
+	if got := f.index("idx_feat_docs"); got != "sibling" {
+		t.Fatalf("the sibling's index holds %q, want it untouched", got)
+	}
+}
+
 // TestDerivedRebuildFailureLeavesNoBuiltAt: an in-place rebuild that fails
 // after writing must not leave the earlier built-at record vouching for
 // what it wrote, or the next prepare would keep it.

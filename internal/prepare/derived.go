@@ -127,7 +127,9 @@ func (r *derivedRun) prepare(
 		return Outcome{}, fmt.Errorf("derived_from %s: databases[%d]: %w", d.DerivedFrom, i, err)
 	}
 	if !src.Reused {
-		if err := dropBuiltAt(ctx, r.st, r.worktreeID, key, d); err != nil {
+		// Uncancellable: a run cancelled just after its source reset must
+		// still drop the record, or the next prepare keeps the old index.
+		if err := dropBuiltAt(context.WithoutCancel(ctx), r.st, r.worktreeID, key, d); err != nil {
 			return Outcome{}, err
 		}
 	}
@@ -258,7 +260,7 @@ func settleDerived(
 	if templateBuiltTargets(ctx, st, exists, worktreeID, target, d.Engine, d.Connection, nil, key.Fingerprint()) {
 		out.CacheHit, out.Reused = true, true
 	} else {
-		if err := dropBuiltAt(ctx, st, worktreeID, target, d); err != nil {
+		if err := dropBuiltAt(context.WithoutCancel(ctx), st, worktreeID, target, d); err != nil {
 			return Outcome{}, true, err
 		}
 		if err := rebuild(ctx); err != nil {
