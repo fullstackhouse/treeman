@@ -133,12 +133,14 @@ func recoverTestClone(
 		return "", nil
 	}
 	defer func() { _ = conn.Close() }()
-	// An index family is named by its key_prefix, as in prepare and
-	// teardown; its name_template is empty. Whatever the engine, an empty
-	// name is refused, not dropped by: DropMatching("") matches every
-	// namespace on the server (FSH P5).
+	// An index or key family is named by its key_prefix, as in prepare and
+	// teardown; its name_template is empty. S3 keeps the empty
+	// name_template, so its buckets, whose objects treeman cannot rebuild
+	// (#22), are never dropped here. Whatever the engine, an empty name is
+	// refused, not dropped by: DropMatching("") matches every namespace on
+	// the server (FSH P5).
 	tmpl := d.NameTemplate
-	if fam == engine.FamilyES {
+	if fam == engine.FamilyES || fam == engine.FamilyRedis {
 		tmpl = d.KeyPrefix
 	}
 	name, err := template.Render(tmpl, tplCtx)
@@ -148,7 +150,16 @@ func recoverTestClone(
 	if name == "" {
 		return "", errors.New("refusing to drop by an empty prefix")
 	}
-	dropped, err := conn.DropMatching(ctx, name)
+	// The main_worktree overlay renders a bare prefix, which also matches
+	// every sibling worktree's `<prefix>_<slug>_*`, so a family that can
+	// filter spares what a sibling's slug owns, as prepare's cold-build
+	// drop does (FSH P5).
+	drop := conn.DropMatching
+	if f, ok := conn.(engineconn.FilteredDropper); ok {
+		keep := siblingKeep(siblingSlugs(ctx, st, repoID, worktreeID))
+		drop = func(ctx context.Context, n string) (int, error) { return f.DropMatchingFiltered(ctx, n, keep) }
+	}
+	dropped, err := drop(ctx, name)
 	if err != nil {
 		return name, err
 	}

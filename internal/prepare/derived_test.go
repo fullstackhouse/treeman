@@ -1,20 +1,28 @@
 package prepare
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stubbedev/treeman/internal/config"
 	"github.com/stubbedev/treeman/internal/slug"
 	"github.com/stubbedev/treeman/internal/store"
+	"github.com/stubbedev/treeman/internal/template"
 )
 
 // fakeES serves the slice of the Elasticsearch API prepareES drives — the
@@ -87,6 +95,117 @@ func indicesUnder(t *testing.T, dir, prefix string) []string {
 		}
 	}
 	return out
+}
+
+// fakeRedis serves the slice of RESP2 the Redis driver's prefix drop
+// drives — SCAN … MATCH, in one page, and DEL — over an in-memory key set.
+// HELLO is refused, so the client falls back to RESP2, and every other
+// command is acknowledged. left lists the keys still set, sorted.
+func fakeRedis(t *testing.T, keys ...string) (url string, left func() []string) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	var mu sync.Mutex
+	set := map[string]bool{}
+	for _, k := range keys {
+		set[k] = true
+	}
+	reply := func(args []string) string {
+		mu.Lock()
+		defer mu.Unlock()
+		switch strings.ToUpper(args[0]) {
+		case "HELLO":
+			return "-ERR unknown command 'HELLO'\r\n"
+		case "SCAN":
+			var hits []string
+			for i := 2; i+1 < len(args); i += 2 {
+				if strings.EqualFold(args[i], "MATCH") {
+					for k := range set {
+						if ok, _ := path.Match(args[i+1], k); ok {
+							hits = append(hits, k)
+						}
+					}
+				}
+			}
+			var b strings.Builder
+			fmt.Fprintf(&b, "*2\r\n$1\r\n0\r\n*%d\r\n", len(hits))
+			for _, k := range hits {
+				fmt.Fprintf(&b, "$%d\r\n%s\r\n", len(k), k)
+			}
+			return b.String()
+		case "DEL":
+			n := 0
+			for _, k := range args[1:] {
+				if set[k] {
+					delete(set, k)
+					n++
+				}
+			}
+			return fmt.Sprintf(":%d\r\n", n)
+		default:
+			return "+OK\r\n"
+		}
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer func() { _ = c.Close() }()
+				r := bufio.NewReader(c)
+				for {
+					args, err := readRESPCommand(r)
+					if err != nil || len(args) == 0 {
+						return
+					}
+					if _, err := io.WriteString(c, reply(args)); err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	return "redis://" + ln.Addr().String() + "/0", func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Sorted(maps.Keys(set))
+	}
+}
+
+// readRESPCommand reads one client command: an array of bulk strings.
+func readRESPCommand(r *bufio.Reader) ([]string, error) {
+	header := func(kind byte) (int, error) {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			return 0, err
+		}
+		if line[0] != kind {
+			return 0, fmt.Errorf("fake redis: want %q, got %q", kind, line)
+		}
+		return strconv.Atoi(strings.TrimSpace(line[1:]))
+	}
+	n, err := header('*')
+	if err != nil {
+		return nil, err
+	}
+	args := make([]string, n)
+	for i := range args {
+		size, err := header('$')
+		if err != nil {
+			return nil, err
+		}
+		b := make([]byte, size+2)
+		if _, err := io.ReadFull(r, b); err != nil {
+			return nil, err
+		}
+		args[i] = string(b[:size])
+	}
+	return args, nil
 }
 
 // derivedFixture is one worktree with a sqlite "app database" and an
@@ -340,51 +459,145 @@ func TestDerivedEntrySkippedWithoutItsSource(t *testing.T) {
 	})
 }
 
-// TestRecoverNeverDropsByAnEmptyPrefix: recovering an opensearch entry
-// drops the indices under its rendered key_prefix, as teardown does, and
+// server puts names on the server of a prefix-scoped engine — indices on
+// the fake OpenSearch, keys on a fake Redis it connects — and returns what
+// is left there, sorted.
+func (f *derivedFixture) server(engine string, names []string) (left func() []string) {
+	f.t.Helper()
+	if engine == "redis" {
+		url, left := fakeRedis(f.t, names...)
+		f.cfg.Connections.Redis = &config.RedisConn{URL: url}
+		return left
+	}
+	for _, n := range names {
+		if err := os.WriteFile(filepath.Join(f.esDir, n), nil, 0o644); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	return func() []string { return indicesUnder(f.t, f.esDir, "") }
+}
+
+// recoverEvent fails unless recovery wrote exactly one worktree:recover:*
+// event, of type event at level, and returns its message.
+func (f *derivedFixture) recoverEvent(event, level string) string {
+	f.t.Helper()
+	evs, err := f.st.QueryEvents(f.ctx, store.EventFilter{
+		WorktreeID: f.wtID, EventTypes: []string{store.EvtWorktreeRecoverDrop, store.EvtWorktreeRecoverError},
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if len(evs) != 1 || evs[0].EventType != event || evs[0].Level != level {
+		f.t.Fatalf("recovery events %+v, want one %s %s", evs, level, event)
+	}
+	return evs[0].Message
+}
+
+// TestRecoverNeverDropsByAnEmptyPrefix: recovering an opensearch or redis
+// entry drops what its rendered key_prefix names, as teardown does, and
 // refuses with a warning when there is no prefix to drop by. Its
 // name_template is empty, and DropMatching("") lists and deletes every
 // index on the cluster: another worktree's, the templates, and indices
 // treeman never made.
 func TestRecoverNeverDropsByAnEmptyPrefix(t *testing.T) {
 	cluster := []string{"idx_other-docs", derivedIndex, "tm_0123456789abcdef_docs", "unrelated"}
+	keys := []string{"app:other:sess", "app:wtslug:sess", "unrelated"}
 	for _, tc := range []struct {
-		name, keyPrefix string
-		left            []string // the indices recovery leaves on the cluster
-		event, level    string   // the one recovery event it writes
+		name, engine, keyPrefix string
+		names, left             []string // on the server before and after recovery
+		event, level            string   // the one recovery event it writes
 	}{
 		{
-			name: "key_prefix only", keyPrefix: "idx_{slug}-",
-			left:  []string{"idx_other-docs", "tm_0123456789abcdef_docs", "unrelated"},
+			name: "opensearch key_prefix", engine: "opensearch", keyPrefix: "idx_{slug}-",
+			names: cluster, left: []string{"idx_other-docs", "tm_0123456789abcdef_docs", "unrelated"},
 			event: store.EvtWorktreeRecoverDrop, level: store.LevelInfo,
 		},
 		{
-			name: "neither", left: cluster,
+			name: "opensearch neither", engine: "opensearch", names: cluster, left: cluster,
+			event: store.EvtWorktreeRecoverError, level: store.LevelWarn,
+		},
+		{
+			name: "redis key_prefix", engine: "redis", keyPrefix: "app:{slug}:",
+			names: keys, left: []string{"app:other:sess", "unrelated"},
+			event: store.EvtWorktreeRecoverDrop, level: store.LevelInfo,
+		},
+		{
+			name: "redis neither", engine: "redis", names: keys, left: keys,
 			event: store.EvtWorktreeRecoverError, level: store.LevelWarn,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newDerivedFixture(t, `true`)
-			for _, n := range cluster {
-				if err := os.WriteFile(filepath.Join(f.esDir, n), nil, 0o644); err != nil {
-					t.Fatal(err)
-				}
-			}
-			f.cfg.Databases = []config.DatabaseConfig{{Engine: "opensearch", KeyPrefix: tc.keyPrefix}}
+			left := f.server(tc.engine, tc.names)
+			f.cfg.Databases = []config.DatabaseConfig{{Engine: tc.engine, KeyPrefix: tc.keyPrefix}}
 			RecoverDatabases(f.ctx, f.cfg, "wtslug", f.wt, f.repoID, f.wtID, f.st, []int{0})
-			if got := indicesUnder(t, f.esDir, ""); !slices.Equal(got, tc.left) {
-				t.Fatalf("recovery left %v on the cluster, want %v", got, tc.left)
+			if got := left(); !slices.Equal(got, tc.left) {
+				t.Fatalf("recovery left %v on the server, want %v", got, tc.left)
 			}
-			evs, err := f.st.QueryEvents(f.ctx, store.EventFilter{
-				WorktreeID: f.wtID, EventTypes: []string{store.EvtWorktreeRecoverDrop, store.EvtWorktreeRecoverError},
-			})
-			if err != nil {
+			f.recoverEvent(tc.event, tc.level)
+		})
+	}
+}
+
+// TestRecoverSparesSiblingWorktrees: the main_worktree overlay renders a
+// slug-free key_prefix, which also prefixes every sibling worktree's
+// `<prefix>_<slug>_*` indices and keys. Recovering the main worktree drops
+// its own and leaves the siblings', as prepare's cold-build drop does. The
+// fixture's worktree stands in for the main one.
+func TestRecoverSparesSiblingWorktrees(t *testing.T) {
+	for _, tc := range []struct {
+		engine, keyPrefix string
+		names, left       []string // on the server before and after recovery
+	}{
+		{
+			engine: "opensearch", keyPrefix: "kho_",
+			names: []string{"kho_docs", "kho_feat_docs", "kho_users", "unrelated"},
+			left:  []string{"kho_feat_docs", "unrelated"},
+		},
+		{
+			engine: "redis", keyPrefix: "kho:",
+			names: []string{"kho:feat:sess", "kho:sess", "kho:users", "unrelated"},
+			left:  []string{"kho:feat:sess", "unrelated"},
+		},
+	} {
+		t.Run(tc.engine, func(t *testing.T) {
+			f := newDerivedFixture(t, `true`)
+			if _, err := f.st.EnsureWorktree(f.ctx, f.repoID, filepath.Join(f.wt, "feat"), "feat", "feat"); err != nil {
 				t.Fatal(err)
 			}
-			if len(evs) != 1 || evs[0].EventType != tc.event || evs[0].Level != tc.level {
-				t.Fatalf("recovery events %+v, want one %s %s", evs, tc.level, tc.event)
+			left := f.server(tc.engine, tc.names)
+			f.cfg.Databases = []config.DatabaseConfig{{Engine: tc.engine, KeyPrefix: tc.keyPrefix}}
+			RecoverDatabases(f.ctx, f.cfg, "wtslug", f.wt, f.repoID, f.wtID, f.st, []int{0})
+			if got := left(); !slices.Equal(got, tc.left) {
+				t.Fatalf("recovery left %v on the server, want %v", got, tc.left)
+			}
+			want := fmt.Sprintf("dropped %s* (2)", tc.keyPrefix)
+			if msg := f.recoverEvent(store.EvtWorktreeRecoverDrop, store.LevelInfo); !strings.Contains(msg, want) {
+				t.Fatalf("recovery event %q, want %q", msg, want)
 			}
 		})
+	}
+}
+
+// TestDerivedEntryNeedsItsSourceOutcome: a derived entry prepared without
+// its source's outcome in ctx, outside derivedRun.prepare, fails before
+// its seed runs. Its key would leave the source out, and the template path
+// would snapshot an index seeded from a database it never waited for.
+func TestDerivedEntryNeedsItsSourceOutcome(t *testing.T) {
+	f := newDerivedFixture(t, `printf template > "$TREEMAN_TARGET_DB"`)
+	f.mustRun("first prepare")
+	seeds, snaps := f.seeds(), f.snapshotFingerprints()
+
+	tplCtx := template.FromSlug(slug.Slug{Value: "wtslug", Source: slug.SourceTicket})
+	_, err := prepareOneEngine(f.ctx, f.cfg, f.cfg.Databases[1], 1, tplCtx, f.wt, f.st, f.repoID, f.wtID, nil)
+	if err == nil || !strings.Contains(err.Error(), "derived_from sqlite: prepared without the outcome of its source") {
+		t.Fatalf("want an error naming the missing source outcome, got %v", err)
+	}
+	if got := f.seeds(); got != seeds {
+		t.Fatalf("the seed ran: %d runs, want %d", got, seeds)
+	}
+	if got := f.snapshotFingerprints(); !slices.Equal(got, snaps) {
+		t.Fatalf("snapshots changed: %v → %v", snaps, got)
 	}
 }
 

@@ -230,6 +230,11 @@ func dropBuiltAt(ctx context.Context, st *store.Store, worktreeID int64, key str
 // done=false sends an entry whose source was just rebuilt at template
 // state down the caller's template path (derivedRun.prepare has dropped
 // its built-at record already).
+//
+// ctx must carry the source's outcome, which only derivedRun.prepare puts
+// there. Without it the entry fails: the template path would key it on
+// its own inputs alone and snapshot what the seed read from a database
+// it never waited for.
 func settleDerived(
 	ctx context.Context,
 	st *store.Store,
@@ -241,7 +246,11 @@ func settleDerived(
 	rebuild func(context.Context) error,
 	started time.Time,
 ) (Outcome, bool, error) {
-	if src, _ := derivedSource(ctx); !src.Reused {
+	src, ok := derivedSource(ctx)
+	if !ok {
+		return Outcome{}, true, fmt.Errorf("derived_from %s: prepared without the outcome of its source", d.DerivedFrom)
+	}
+	if !src.Reused {
 		return Outcome{}, false, nil
 	}
 	out := Outcome{Engine: d.Engine, SourceDB: target, Fingerprint: key.Fingerprint()}

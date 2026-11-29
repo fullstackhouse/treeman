@@ -79,12 +79,13 @@ jobs:
           allowed="$allowed"'|^cmd/treeman/cmd/(misc|doctor_engines)\.go'
           # P5, derived entries (`databases[].derived_from`): the config field
           # and its validation, prepare's ordering and rebuild decision,
-          # recovery's drop prefix, their new files, the docker-tier suite, and
-          # the config reference and schemas regenerated from the field. Every
-          # file P4 also edits is listed again, so dropping either patch leaves
-          # the other's list whole.
+          # recovery's drop prefix and its filtered drop, their new files, the
+          # docker-tier suite, and the config reference and schemas regenerated
+          # from the field. Every file P4 also edits is listed again, so
+          # dropping either patch leaves the other's list whole.
           allowed="$allowed"'|^internal/config/(config|validate|derived_from|derived_from_test)\.go'
           allowed="$allowed"'|^internal/prepare/(prepare|derived|derived_test|recover)\.go'
+          allowed="$allowed"'|^internal/db/engineconn/filtered_drop\.go'
           allowed="$allowed"'|^e2e/derived/'
           allowed="$allowed"'|^(docs/config-reference\.md|schemas/treeman(\.global)?\.schema\.json)$'
           base="$(git merge-base HEAD upstream/master)"
