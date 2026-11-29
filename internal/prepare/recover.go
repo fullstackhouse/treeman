@@ -156,7 +156,14 @@ func recoverTestClone(
 	// drop does (FSH P5).
 	drop := conn.DropMatching
 	if f, ok := conn.(engineconn.FilteredDropper); ok {
-		keep := siblingKeep(siblingSlugs(ctx, st, repoID, worktreeID))
+		// Recovery runs on the failure path, where a struggling store is
+		// likelier: a sibling list it cannot read refuses the drop rather
+		// than dropping unfiltered (FSH P5).
+		slugs, err := recoverySiblingSlugs(ctx, st, repoID, worktreeID)
+		if err != nil {
+			return name, fmt.Errorf("refusing to drop %s* without the sibling filter: %w", name, err)
+		}
+		keep := siblingKeep(slugs)
 		drop = func(ctx context.Context, n string) (int, error) { return f.DropMatchingFiltered(ctx, n, keep) }
 	}
 	dropped, err := drop(ctx, name)
@@ -251,4 +258,22 @@ func emitRecoveryDrop(ctx context.Context, st *store.Store, repoID, worktreeID i
 			"target": target,
 			"count":  count,
 		})
+}
+
+// recoverySiblingSlugs is siblingSlugs with the store's error kept: prepare's
+// cold-build drop treats an unreadable list as no siblings, which recovery's
+// unfiltered fallback must not (FSH P5).
+func recoverySiblingSlugs(ctx context.Context, st *store.Store, repoID, selfWtID int64) ([]string, error) {
+	rows, err := st.ListWorktreesForRepo(ctx, repoID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(rows))
+	for _, w := range rows {
+		if w.ID == selfWtID || w.Slug == "" || w.Deleted {
+			continue
+		}
+		out = append(out, w.Slug)
+	}
+	return out, nil
 }

@@ -579,6 +579,35 @@ func TestRecoverSparesSiblingWorktrees(t *testing.T) {
 	}
 }
 
+// TestRecoverRefusesWithoutTheSiblingList: a store that cannot list the
+// repository's worktrees refuses recovery's drop, so a bare prefix never
+// drops unfiltered, sibling worktrees' indices and keys included.
+func TestRecoverRefusesWithoutTheSiblingList(t *testing.T) {
+	for _, tc := range []struct {
+		engine, keyPrefix string
+		names             []string
+	}{
+		{engine: "opensearch", keyPrefix: "kho_", names: []string{"kho_docs", "kho_feat_docs", "unrelated"}},
+		{engine: "redis", keyPrefix: "kho:", names: []string{"kho:feat:sess", "kho:sess", "unrelated"}},
+	} {
+		t.Run(tc.engine, func(t *testing.T) {
+			f := newDerivedFixture(t, `true`)
+			if _, err := f.st.EnsureWorktree(f.ctx, f.repoID, filepath.Join(f.wt, "feat"), "feat", "feat"); err != nil {
+				t.Fatal(err)
+			}
+			left := f.server(tc.engine, tc.names)
+			f.cfg.Databases = []config.DatabaseConfig{{Engine: tc.engine, KeyPrefix: tc.keyPrefix}}
+			if err := f.st.Close(); err != nil {
+				t.Fatal(err)
+			}
+			RecoverDatabases(f.ctx, f.cfg, "wtslug", f.wt, f.repoID, f.wtID, f.st, []int{0})
+			if got := left(); !slices.Equal(got, tc.names) {
+				t.Fatalf("recovery left %v on the server, want %v untouched", got, tc.names)
+			}
+		})
+	}
+}
+
 // TestDerivedEntryNeedsItsSourceOutcome: a derived entry prepared without
 // its source's outcome in ctx, outside derivedRun.prepare, fails before
 // its seed runs. Its key would leave the source out, and the template path
