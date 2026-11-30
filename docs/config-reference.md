@@ -216,6 +216,7 @@ databases:
       prewarm: 0
       physical_clone_min_bytes: 0
       branch_scoped: false
+      derived_from: '...'
 # Lifecycle hooks fired around worktree create/delete/checkout and
 hooks:
     create-before-engines:
@@ -887,6 +888,35 @@ which needs exclusive access to its source):
     NOT force-terminate another worktree's connections). Close
     those connections, or set `dump.path` to seed from the dump.
 MySQL/MongoDB copy logically and have neither constraint.
+
+#### `derived_from` *(string)*
+
+DerivedFrom names the engine family (`postgres`, `mysql`, …) of
+the one earlier `databases:` entry this entry's content is built
+from — e.g. a search index whose seed reads the app's database.
+Supported on elasticsearch / opensearch entries.
+
+The entry is prepared only after its source, and the source's
+fingerprint is folded into its own, so a cached template holds
+exactly what its seed read from the source's template:
+  - source rebuilt or restored from its template this run → the
+    usual template path (restore the cached template, or drop +
+    migrate + seed + snapshot);
+  - source left as it was → left as it is too when it was built
+    at this fingerprint and its namespace still exists; otherwise
+    rebuilt in place (drop + migrate + seed) against the database
+    as it stands, and NOT recorded as a template — that database
+    may hold rows its template does not;
+  - source failed or skipped → this entry is skipped, without
+    running.
+
+The incremental build never applies: it would restore an
+ancestor and skip the seed. A watcher re-prepare of the source
+re-prepares this entry too. Exactly one earlier entry may carry
+the named family; it must not be s3, branch_scoped, or derived
+itself. A derived entry takes no `dump`, `test_clones` (nor from
+its `main_worktree.databases` overlay), `prewarm` or
+`branch_scoped`.
 
 ### DatabaseOverlay
 

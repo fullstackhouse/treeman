@@ -2,6 +2,7 @@ package prepare
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -132,11 +133,40 @@ func recoverTestClone(
 		return "", nil
 	}
 	defer func() { _ = conn.Close() }()
-	name, err := template.Render(d.NameTemplate, tplCtx)
+	// An index or key family is named by its key_prefix, as in prepare and
+	// teardown; its name_template is empty. S3 keeps the empty
+	// name_template, so its buckets, whose objects treeman cannot rebuild
+	// (#22), are never dropped here. Whatever the engine, an empty name is
+	// refused, not dropped by: DropMatching("") matches every namespace on
+	// the server (FSH P5).
+	tmpl := d.NameTemplate
+	if fam == engine.FamilyES || fam == engine.FamilyRedis {
+		tmpl = d.KeyPrefix
+	}
+	name, err := template.Render(tmpl, tplCtx)
 	if err != nil {
 		return "", err
 	}
-	dropped, err := conn.DropMatching(ctx, name)
+	if name == "" {
+		return "", errors.New("refusing to drop by an empty prefix")
+	}
+	// The main_worktree overlay renders a bare prefix, which also matches
+	// every sibling worktree's `<prefix>_<slug>_*`, so a family that can
+	// filter spares what a sibling's slug owns, as prepare's cold-build
+	// drop does (FSH P5).
+	drop := conn.DropMatching
+	if f, ok := conn.(engineconn.FilteredDropper); ok {
+		// Recovery runs on the failure path, where a struggling store is
+		// likelier: a sibling list it cannot read refuses the drop rather
+		// than dropping unfiltered (FSH P5).
+		slugs, err := recoverySiblingSlugs(ctx, st, repoID, worktreeID)
+		if err != nil {
+			return name, fmt.Errorf("refusing to drop %s* without the sibling filter: %w", name, err)
+		}
+		keep := siblingKeep(slugs)
+		drop = func(ctx context.Context, n string) (int, error) { return f.DropMatchingFiltered(ctx, n, keep) }
+	}
+	dropped, err := drop(ctx, name)
 	if err != nil {
 		return name, err
 	}
@@ -228,4 +258,22 @@ func emitRecoveryDrop(ctx context.Context, st *store.Store, repoID, worktreeID i
 			"target": target,
 			"count":  count,
 		})
+}
+
+// recoverySiblingSlugs is siblingSlugs with the store's error kept: prepare's
+// cold-build drop treats an unreadable list as no siblings, which recovery's
+// unfiltered fallback must not (FSH P5).
+func recoverySiblingSlugs(ctx context.Context, st *store.Store, repoID, selfWtID int64) ([]string, error) {
+	rows, err := st.ListWorktreesForRepo(ctx, repoID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(rows))
+	for _, w := range rows {
+		if w.ID == selfWtID || w.Slug == "" || w.Deleted {
+			continue
+		}
+		out = append(out, w.Slug)
+	}
+	return out, nil
 }
