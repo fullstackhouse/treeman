@@ -1,13 +1,7 @@
 {
   "_comment": "Known-vulnerable dependencies at the time of baselining. fsh-vet.yml fails only on advisories NOT listed here. Re-baseline deliberately, in the PR that accepts the new advisory, and say why in the body.",
-  "count": 40,
+  "count": 39,
   "findings": {
-    "github.com/klauspost/compress:GO-2026-5841": {
-      "package": "github.com/klauspost/compress",
-      "version": "1.18.6",
-      "id": "GO-2026-5841",
-      "summary": "OOB read in github.com/klauspost/compress/s2"
-    },
     "golang.org/x/crypto:GHSA-45gg-vh54-h5m9": {
       "package": "golang.org/x/crypto",
       "version": "0.33.0",
