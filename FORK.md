@@ -73,6 +73,8 @@ Planned, not yet written:
 | `.github/workflows/fsh-release.yml` | builds four platforms from source, tests, attests, publishes a release **in this repo** |
 | `.github/workflows/fsh-sync.yml` | nightly: fast-forwards `master` from upstream and opens a PR merging it into `fsh` |
 | `.github/workflows/fsh-vet.yml` | vets what we are about to build — see [Vetting](#vetting) |
+| `.github/dependabot.yml` | groups Dependabot security updates for `go.mod` into one PR; no version-update PRs (DP3) |
+| `.github/workflows/fsh-dependabot-security-automerge.yml` | approves and squash-merges that grouped PR once the other checks pass, unless a package moves a major version (DP3) |
 | `.fsh/upstream-scorecard.json` | baseline OpenSSF Scorecard result for upstream; the drift check compares against it |
 | `.fsh/compare-scorecard.py` | the comparison, failing the job on a regression |
 | `.fsh/upstream-osv.json` | baseline of upstream's known-vulnerable dependencies |

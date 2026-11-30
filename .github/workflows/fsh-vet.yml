@@ -67,7 +67,7 @@ jobs:
           # engine registry, the config schema, prepare, resolve and the docs.
           # The FORK.md row carries the why and the drop-when; this list carries
           # the blast radius. Keep the two in step.
-          allowed='^(FORK\.md|PATCHES\.md|\.fsh/|\.github/workflows/fsh-)'
+          allowed='^(FORK\.md|PATCHES\.md|\.fsh/|\.github/workflows/fsh-|\.github/dependabot\.yml$)'
           allowed="$allowed"'|^(internal/db/mssql/|e2e/mssql/|internal/db/ident/mssql\.go)'
           allowed="$allowed"'|^(go\.mod|go\.sum|justfile|README\.md|docs/|schemas/|e2e/README\.md)'
           allowed="$allowed"'|^internal/(engine/engine(_test)?\.go|schema/schema\.go)'
