@@ -70,6 +70,8 @@ Planned, not yet written:
 | File | Purpose |
 |---|---|
 | `FORK.md` | this file |
+| `AGENTS.md`, `CLAUDE.md` | agent instructions for this fork; `CLAUDE.md` is a one-line `@AGENTS.md` pointer. If upstream adds either file, merge its content in and keep ours as the extra lines |
+| `.fsh/dev-costs.md` | what this repo's CI costs, and the rule that a change adding to it states its weekly cost |
 | `.github/workflows/fsh-release.yml` | builds four platforms from source, tests, attests, publishes a release **in this repo** |
 | `.github/workflows/fsh-sync.yml` | nightly: fast-forwards `master` from upstream and opens a PR merging it into `fsh` |
 | `.github/workflows/fsh-vet.yml` | vets what we are about to build — see [Vetting](#vetting) |
