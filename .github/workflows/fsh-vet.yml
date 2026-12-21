@@ -88,6 +88,8 @@ jobs:
           allowed="$allowed"'|^internal/db/engineconn/filtered_drop\.go'
           allowed="$allowed"'|^e2e/derived/'
           allowed="$allowed"'|^(docs/config-reference\.md|schemas/treeman(\.global)?\.schema\.json)$'
+          # P6: the e2e drizzle fixture's versions (Dependabot alert #1; test-only).
+          allowed="$allowed"'|^e2e/fw_drizzle/fixtures/package\.json$'
           base="$(git merge-base HEAD upstream/master)"
           unexpected="$(git diff --name-only "$base"..HEAD | grep -Ev "$allowed" || true)"
           if [ -n "$unexpected" ]; then
